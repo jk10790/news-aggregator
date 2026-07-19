@@ -25,12 +25,10 @@ _FALLBACK_MODEL = "gemini-2.5-flash"
 
 async def complete(*, tier: str, system: str, user: str,
                    response_model: type[BaseModel] | None = None,
-                   namespace: str = "system", context: str = "",
-                   stream: bool = False, max_retries: int = 3):
-    """Returns str, a parsed response_model instance, or an async chunk iterator (stream=True)."""
+                   namespace: str = "system", max_retries: int = 2):
+    """Returns str or a parsed response_model instance."""
     messages = [{"role": "system", "content": system}, {"role": "user", "content": user}]
-    headers = {"X-Taut-Namespace": namespace, "X-Taut-System": "NewsAggregator",
-               "X-Taut-Context": context, "X-Taut-Tier": tier}
+    headers = {"X-Taut-Namespace": namespace}
     kwargs = {}
     if response_model is not None:
         kwargs["response_format"] = {"type": "json_object"}
@@ -43,10 +41,8 @@ async def complete(*, tier: str, system: str, user: str,
                 continue
             try:
                 resp = await client.chat.completions.create(
-                    model=model, messages=messages, stream=stream,
+                    model=model, messages=messages,
                     extra_headers=headers if client is _taut else {}, **kwargs)
-                if stream:
-                    return resp
                 text = resp.choices[0].message.content
                 return response_model.model_validate_json(text) if response_model else text
             except Exception as e:           # noqa: BLE001 — gateway boundary

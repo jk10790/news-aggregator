@@ -228,7 +228,6 @@ async def build_topic_module(slug: str, date) -> TopicModuleContent | None:
             system=TOPIC_MODULE_SYSTEM_PROMPT,
             user=user_prompt,
             response_model=TopicModuleContent,
-            context="TopicModule",
         )
 
         db.add(TopicModule(topic=slug, module_date=date, content=content.model_dump()))

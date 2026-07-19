@@ -73,7 +73,6 @@ Rules:
             user=user_prompt,
             response_model=InterestExtraction,
             namespace=str(state["chat_id"]),
-            context="extract",
         )
         state["topic"] = extraction.topic
         state["confidence"] = extraction.confidence

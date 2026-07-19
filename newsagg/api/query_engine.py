@@ -105,7 +105,6 @@ async def translate_query(user_query: str, chat_id: str) -> TranslatedQuery:
             user=prompt,
             response_model=TranslatedQuery,
             namespace=str(chat_id),
-            context="translate",
         )
     except Exception as e:
         logger.error(f"Translation failed: {e}")
@@ -164,7 +163,6 @@ async def router_node(state: GraphState) -> GraphState:
         system="You are a message router.",
         user=prompt,
         namespace=str(state["chat_id"]),
-        context="router",
     )
     intent = intent.strip().lower()
     state["intent"] = "greeting" if "greeting" in intent else "news"
@@ -198,7 +196,6 @@ async def evaluator_node(state: GraphState) -> GraphState:
             user=prompt,
             response_model=ContextGrade,
             namespace=str(state["chat_id"]),
-            context="evaluator",
         )
         state["grade"] = "sufficient" if grade_result.score >= SUFFICIENT_SCORE_THRESHOLD else "insufficient"
     except Exception as e:
@@ -230,19 +227,12 @@ async def generate_node(state: GraphState) -> GraphState:
 
     prompt = RAG_PROMPT_TEMPLATE.format(context_text=state["context_text"], query=state["query"])
 
-    response = await complete(
+    answer = await complete(
         tier="complex",
         system="You are a factual, conversational AI news assistant.",
         user=prompt,
         namespace=str(state["chat_id"]),
-        context="generate",
-        stream=True,
     )
-    answer = ""
-    async for chunk in response:
-        content = chunk.choices[0].delta.content
-        if content:
-            answer += content
     state["answer"] = answer
     return state
 

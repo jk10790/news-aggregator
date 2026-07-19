@@ -109,8 +109,7 @@ async def triage_article(article: ArticleRaw) -> TriageOutput:
         system=TRIAGE_SYSTEM_PROMPT,
         user=user_prompt,
         response_model=TriageOutput,
-        context="Triage",
-        namespace="system",
+        namespace=article.link,
     )
 
 

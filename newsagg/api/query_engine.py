@@ -15,12 +15,12 @@ import logging
 import os
 from typing import Optional, List, TypedDict
 
+import httpx
 from pydantic import BaseModel, Field
 from langgraph.graph import StateGraph, END
 from langgraph.checkpoint.memory import MemorySaver
-from duckduckgo_search import DDGS
 
-from newsagg.config import CHROMA_SERVER_HOST, CHROMA_SERVER_PORT
+from newsagg.config import CHROMA_SERVER_HOST, CHROMA_SERVER_PORT, TAVILY_API_KEY
 from newsagg.core.llm import complete
 from newsagg.core.embeddings import embed
 
@@ -205,15 +205,47 @@ async def evaluator_node(state: GraphState) -> GraphState:
     return state
 
 
+async def tavily_search(query: str, max_results: int = 3) -> list[dict]:
+    """Real search API (free tier), not a DDG scrape — no anonymous-scrape
+    rate-limiting. include_raw_content asks Tavily to fetch+clean the full
+    page server-side, so web_ingest doesn't need to fetch/parse pages itself."""
+    async with httpx.AsyncClient(timeout=15.0) as client:
+        resp = await client.post(
+            "https://api.tavily.com/search",
+            json={
+                "api_key": TAVILY_API_KEY,
+                "query": query,
+                "max_results": max_results,
+                "include_raw_content": True,
+            },
+        )
+        resp.raise_for_status()
+        return resp.json().get("results", [])
+
+
 async def web_search_node(state: GraphState) -> GraphState:
     logger.info("Executing Web Search Fallback...")
+    if not TAVILY_API_KEY:
+        logger.warning("Web search skipped: TAVILY_API_KEY not set.")
+        state["retries"] += 1
+        return state
     try:
-        results = DDGS().text(state["semantic_query"], backend="auto", max_results=3)
+        results = await tavily_search(state["semantic_query"], max_results=3)
         search_text = "\n".join(
-            f"Web Search Result: {r.get('title', '')} | URL: {r.get('href', '')}\nContent: {r.get('body', '')}"
+            f"Web Search Result: {r.get('title', '')} | URL: {r.get('url', '')}\nContent: {r.get('content', '')}"
             for r in results
         )
         state["context_text"] += f"\n{search_text}\n"
+
+        # Fire-and-forget: triages each result's raw_content through the
+        # normal pipeline and stores it in Chroma so a similar future query
+        # hits retrieval instead of web search again. Never awaited — must
+        # not add latency to this answer.
+        import asyncio
+
+        from newsagg.api.web_ingest import ingest_web_results
+
+        asyncio.create_task(ingest_web_results(results))
     except Exception as e:
         logger.error(f"Web search failed: {e}")
     state["retries"] += 1
@@ -225,12 +257,15 @@ async def generate_node(state: GraphState) -> GraphState:
         state["answer"] = "Hello! I am your personalized AI News Agent. What news are you looking for today?"
         return state
 
-    prompt = RAG_PROMPT_TEMPLATE.format(context_text=state["context_text"], query=state["query"])
-
+    # context kept out of `user` on purpose (see core.llm.complete's docstring)
+    # so taut's semantic cache keys off the actual query, not a prompt
+    # dominated by retrieved-document text — different context correctly
+    # misses the cache instead of false-hitting a stale answer.
     answer = await complete(
         tier="complex",
-        system="You are a factual, conversational AI news assistant.",
-        user=prompt,
+        system=RAG_PROMPT_TEMPLATE,
+        context=f"### CONTEXT DOCUMENTS:\n{state['context_text']}",
+        user=state["query"],
         namespace=str(state["chat_id"]),
     )
     state["answer"] = answer

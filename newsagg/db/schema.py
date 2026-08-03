@@ -22,9 +22,10 @@ class User(Base):
     id = Column(Integer, primary_key=True)
     telegram_chat_id = Column(String, unique=True, nullable=False)  # sole identity in v1
     first_name = Column(String, nullable=True)          # from Telegram, for greeting
-    timezone = Column(String, default="UTC")            # IANA name; v1 stores, doesn't convert
+    timezone = Column(String, default="UTC")            # IANA name, set via /timezone
     delivery_cadence = Column(String, default="daily")  # 'daily' | 'weekly' | 'paused'
-    delivery_hour_utc = Column(Integer, default=7)      # 0-23
+    delivery_hour_local = Column(Integer, default=7)    # 0-23, what the user picked, in `timezone`
+    delivery_hour_utc = Column(Integer, default=7)      # 0-23, derived (core.timeutil) — scheduler reads only this
     created_at = Column(DateTime(timezone=True), server_default=func.now())
 
     interests = relationship("Interest", back_populates="user", cascade="all, delete-orphan")

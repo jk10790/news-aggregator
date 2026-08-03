@@ -1,7 +1,7 @@
 """Unit tests for newsagg.core.llm.complete (ADR-3, Phase 9).
 
 Hermetic: respx intercepts httpx at the transport layer, so the module-level
-_taut/_gemini AsyncOpenAI clients built at import time (newsagg/core/llm.py)
+_taut/_anthropic AsyncOpenAI clients built at import time (newsagg/core/llm.py)
 never make a real network call — respx patches the transport regardless of
 when the client objects were constructed. asyncio.sleep is monkeypatched to
 a no-op so the exponential backoff between retry attempts doesn't slow the
@@ -17,7 +17,7 @@ from pydantic import BaseModel
 from newsagg.core import llm as llm_module
 
 TAUT_CHAT_URL = "http://localhost:8000/v1/chat/completions"
-GEMINI_CHAT_URL = "https://generativelanguage.googleapis.com/v1beta/openai/chat/completions"
+ANTHROPIC_CHAT_URL = "https://api.anthropic.com/v1/chat/completions"
 
 
 class _Schema(BaseModel):
@@ -48,16 +48,16 @@ def _no_sleep(monkeypatch):
 
 @pytest.mark.asyncio
 @respx.mock
-async def test_taut_500_falls_back_to_gemini_route():
+async def test_taut_500_falls_back_to_anthropic_route():
     respx.post(TAUT_CHAT_URL).mock(return_value=httpx.Response(500, json={"error": "taut down"}))
-    gemini_route = respx.post(GEMINI_CHAT_URL).mock(
-        return_value=httpx.Response(200, json=_openai_response("hello from gemini"))
+    anthropic_route = respx.post(ANTHROPIC_CHAT_URL).mock(
+        return_value=httpx.Response(200, json=_openai_response("hello from anthropic"))
     )
 
     result = await llm_module.complete(tier="simple", system="sys", user="hi")
 
-    assert result == "hello from gemini"
-    assert gemini_route.call_count == 1
+    assert result == "hello from anthropic"
+    assert anthropic_route.call_count == 1
 
 
 @pytest.mark.asyncio
@@ -83,12 +83,36 @@ async def test_response_model_schema_injected_into_system_message():
 
 @pytest.mark.asyncio
 @respx.mock
+async def test_context_sent_as_separate_message_before_user():
+    """Regression test: context must never be concatenated into `user` —
+    taut's semantic cache keys off the last user-role message, so stuffing
+    retrieved context into it lets a large constant prompt dominate the
+    embedding and false-hit the cache across calls with different context
+    (see core.llm.complete's docstring)."""
+    route = respx.post(TAUT_CHAT_URL).mock(
+        return_value=httpx.Response(200, json=_openai_response("answer"))
+    )
+
+    await llm_module.complete(
+        tier="simple", system="sys", context="the retrieved docs", user="the actual question"
+    )
+
+    sent_body = json.loads(route.calls.last.request.content)
+    messages = sent_body["messages"]
+    assert [m["role"] for m in messages] == ["system", "user", "user"]
+    assert messages[0]["content"] == "sys"
+    assert messages[1]["content"] == "the retrieved docs"
+    assert messages[2]["content"] == "the actual question"
+
+
+@pytest.mark.asyncio
+@respx.mock
 async def test_all_routes_failing_retries_then_raises():
     taut_route = respx.post(TAUT_CHAT_URL).mock(return_value=httpx.Response(500))
-    gemini_route = respx.post(GEMINI_CHAT_URL).mock(return_value=httpx.Response(500))
+    anthropic_route = respx.post(ANTHROPIC_CHAT_URL).mock(return_value=httpx.Response(500))
 
     with pytest.raises(RuntimeError, match="All LLM routes failed after 2 attempts"):
         await llm_module.complete(tier="simple", system="sys", user="hi", max_retries=2)
 
     assert taut_route.call_count == 2
-    assert gemini_route.call_count == 2
+    assert anthropic_route.call_count == 2

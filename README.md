@@ -6,8 +6,15 @@ a personalized daily/weekly brief to each user's Telegram chat at the hour
 they choose — with zero operator involvement after `/start`. Users can also
 just ask the bot questions and get a conversational, RAG-backed answer.
 
-See `docs/OVERHAUL_PLAN.md` for the full design rationale (ADRs) behind the
-current architecture.
+**Documentation:**
+
+- [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) — components, data flow, key design decisions
+- [`docs/DATA_MODEL.md`](docs/DATA_MODEL.md) — DB schema, Kafka contracts, Chroma metadata, taxonomy
+- [`docs/DEVELOPMENT.md`](docs/DEVELOPMENT.md) — setup, tests, conventions and grep gates
+- [`docs/OPERATIONS.md`](docs/OPERATIONS.md) — running, ingesting, backfills, troubleshooting
+- [`docs/ROADMAP.md`](docs/ROADMAP.md) — future features and their hook points
+- [`docs/OVERHAUL_PLAN.md`](docs/OVERHAUL_PLAN.md) — historical: the v1 rearchitecture plan and its ADRs
+- [`docs/learning/`](docs/learning/) — standalone study notes (not system docs)
 
 ---
 
@@ -19,7 +26,7 @@ cd news-aggregator
 
 cp .env.example .env
 # edit .env: at minimum set TELEGRAM_BOT_TOKEN (from @BotFather) and
-# GEMINI_API_KEY (https://aistudio.google.com/apikey)
+# ANTHROPIC_API_KEY (https://console.anthropic.com/settings/keys)
 
 docker compose up -d          # Redpanda, ChromaDB, Postgres, Taut proxy
 
@@ -53,7 +60,7 @@ operator at any point.
 | Redpanda Console | `8080` | Web UI to inspect topics/offsets ([http://localhost:8080](http://localhost:8080)). |
 | ChromaDB | `8002` (container `8000`) | Vector store: parent/child chunks, taxonomy-boolean metadata. |
 | Postgres | `5432` | `users`, `interests`, `topic_modules`, `briefs` (Alembic-managed). |
-| Taut proxy | `8000` | OpenAI-compatible LLM gateway (`newsagg/core/llm.py`'s only client target); routes `simple` → local Ollama, `standard`/`complex` → Gemini, with a direct-Gemini fallback baked into the gateway if Taut is unreachable. |
+| Taut proxy | `8000` | OpenAI-compatible LLM gateway (`newsagg/core/llm.py`'s only client target); routes `simple` → local Ollama, `standard` → Claude Haiku, `complex` → Claude Sonnet, with a direct-Anthropic fallback baked into the gateway if Taut is unreachable. |
 | FastAPI (`newsagg-api`) | `8050` | `/query` (NDJSON RAG stream), `/brief/{chat_id}`, `/webhook/telegram` (deploy-time alternative to long-polling), `/health`. |
 
 ---
@@ -101,7 +108,7 @@ Key design decisions (full rationale in `docs/OVERHAUL_PLAN.md` §2):
 - **One LLM gateway** (`newsagg/core/llm.py`) — every LLM call in the
   codebase goes through `complete()`. It's the only module allowed to
   construct an `openai.AsyncOpenAI` client, and the only place retry/tier
-  routing/Taut→Gemini fallback logic lives.
+  routing/Taut→Anthropic fallback logic lives.
 - **Fixed topic taxonomy** (`newsagg/core/taxonomy.py`) — triage, storage,
   the interest picker, and the Observer all classify into the same 10
   slugs (`ai`, `cloud`, `security`, `startups`, `programming`, `distsys`,
@@ -165,7 +172,7 @@ docker compose up -d               # required for the e2e suite below
 pytest tests/e2e -m e2e            # real Postgres/Redpanda/Chroma; LLM + Telegram mocked
 ```
 
-`tests/unit/` covers taxonomy, the LLM gateway (respx-mocked Taut→Gemini
+`tests/unit/` covers taxonomy, the LLM gateway (respx-mocked Taut→Anthropic
 fallback + retries), triage validation/DLQ routing, the Chroma topic filter,
 interest decay, brief HTML assembly, scheduler due-selection, and bot
 handlers (fake Telegram API + in-memory sqlite).
@@ -198,6 +205,6 @@ scripts/dev.sh             # docker compose up + migrate + launch all services
 scripts/backfill_reingest.py
 tests/unit/                # hermetic
 tests/e2e/                  # requires docker compose
-docs/OVERHAUL_PLAN.md       # architecture ADRs + phase-by-phase build log
-docs/ROADMAP.md              # explicitly out-of-scope-for-v1 future hooks
+docs/                       # ARCHITECTURE, DATA_MODEL, DEVELOPMENT, OPERATIONS,
+                            # ROADMAP, OVERHAUL_PLAN (historical), learning/
 ```

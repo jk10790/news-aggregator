@@ -59,7 +59,7 @@ async def fetch_and_parse_feed(feed_name: str, feed_url: str) -> list:
         logger.error(f"Error parsing feed '{feed_name}': {str(e)}")
         return []
 
-async def main():
+async def _main():
     logger.info("Initializing Ingestion Producer...")
     
     # 1. Fetch all configured feeds concurrently
@@ -98,6 +98,11 @@ async def main():
         await producer.stop()
         logger.info("Redpanda Producer connection closed cleanly.")
 
+def main():
+    """Entry point for the `newsagg-producer` console script."""
+    asyncio.run(_main())
+
+
 if __name__ == "__main__":
     # Run the async main loop
-    asyncio.run(main())
+    main()

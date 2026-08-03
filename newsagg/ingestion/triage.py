@@ -187,7 +187,7 @@ async def _run_once(consumer: AIOKafkaConsumer, producer: AIOKafkaProducer) -> i
     return len(raw_values)
 
 
-async def main():
+async def _main():
     logger.info("Starting Triage Consumer...")
 
     consumer = AIOKafkaConsumer(
@@ -212,6 +212,12 @@ async def main():
         logger.info("Triage consumer stopped.")
 
 
+def main():
+    """Entry point for the `newsagg-triage` console script."""
+    logging.basicConfig(level=logging.INFO, format="%(asctime)s - %(levelname)s - %(message)s")
+    asyncio.run(_main())
+
+
 if __name__ == "__main__":
     logging.basicConfig(level=logging.INFO, format="%(asctime)s - %(levelname)s - %(message)s")
-    asyncio.run(main())
+    main()

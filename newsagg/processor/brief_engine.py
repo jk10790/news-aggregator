@@ -388,7 +388,10 @@ async def run_hour(now: datetime.datetime) -> None:
             due_users.append(user)
 
         if not due_users:
+            logger.info("run_hour(%02d:00 UTC): no users due.", now.hour)
             return
+
+        logger.info("run_hour(%02d:00 UTC): %d user(s) due.", now.hour, len(due_users))
 
         user_topics: dict[int, list[str]] = {}
         topic_slugs: set[str] = set()

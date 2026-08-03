@@ -41,9 +41,9 @@ brain/notes folders.
       no-op dependency).
 
 - [ ] **AWS migration.** Deferred until the local v1 architecture has run
-      clean for a few weeks. See `docs/AWS_NORTH_STAR.md` for the
-      previously-drafted enterprise/cloud target (Kinesis, OpenSearch,
-      Bedrock) — it predates this overhaul and will need reconciling with
-      the ADRs in `OVERHAUL_PLAN.md` (in particular ADR-3's Taut gateway
-      and ADR-7's Postgres-via-Alembic-only rule) before being picked back
-      up.
+      clean for a few weeks. A pre-overhaul enterprise/cloud draft (Kinesis,
+      OpenSearch, Bedrock) existed as `docs/AWS_NORTH_STAR.md` — removed in
+      the docs cleanup as it predates this overhaul; recover it from git
+      history if picked back up, and reconcile it with the ADRs in
+      `OVERHAUL_PLAN.md` (in particular ADR-3's Taut gateway and ADR-7's
+      Postgres-via-Alembic-only rule).

@@ -10,52 +10,34 @@ load_dotenv()
 RSS_FEEDS = {
     # Tech News Aggregators & Publications
     "tech_meme": "https://www.techmeme.com/feed.xml",
-    # "hacker_news": "https://news.ycombinator.com/rss",
-    # "techcrunch": "https://techcrunch.com/feed/",
-    # "the_verge": "https://www.theverge.com/tech/rss/index.xml",
-    # "wired": "https://www.wired.com/feed/rss",
-    # "ars_technica": "https://feeds.arstechnica.com/arstechnica/index",
-    # "engadget": "https://www.engadget.com/rss.xml",
-    # "venturebeat": "https://venturebeat.com/feed/",
-    # "zdnet": "https://www.zdnet.com/news/rss.xml",
-    # "techradar": "https://www.techradar.com/rss",
-    "mit_tech_review": "https://www.technologyreview.com/feed/",
 
     # Artificial Intelligence & Data Science
-    # "openai_blog": "https://openai.com/blog/rss.xml",
-    # "kdnuggets": "https://www.kdnuggets.com/feed",
-    # "microsoft_research": "https://www.microsoft.com/en-us/research/feed/",
-    "google_feed": "https://news.google.com/rss/search?q=Artificial+Intelligence+OR+Machine+Learning",
     "arxiv_feed": "https://rss.arxiv.org/rss/cs.AI",
 
     #Sports
     "espn_feed": "https://www.espn.com/espn/rss/news",
-    "yahoo_sports": "https://sports.yahoo.com/rss/",
-
-    "google_news": "https://news.google.com/rss",
-    # Developer Communities & Forums
-    # "reddit_programming": "https://www.reddit.com/r/programming/.rss",
-    # "dev_to": "https://dev.to/feed",
-    # "stackoverflow_blog": "https://stackoverflow.blog/feed/",
-    # "infoq": "https://feed.infoq.com/",
-
-    # Engineering & Cloud Infrastructure
-    # "aws_blog": "https://aws.amazon.com/blogs/aws/feed/",
-    # "cloudflare_blog": "https://blog.cloudflare.com/rss/",
-    # "github_blog": "https://github.blog/feed/",
-    # "martin_fowler": "https://martinfowler.com/feed.atom",
-    # "smashing_magazine": "https://www.smashingmagazine.com/feed/",
 
     # Startups & Venture Capital
-    "yc_blog": "https://blog.ycombinator.com/feed/"
+    "yc_blog": "https://blog.ycombinator.com/feed/",
+
+    # India
+    "ndtv": "https://feeds.feedburner.com/ndtvnews-top-stories",
+    "google_news_india": "https://news.google.com/rss?hl=en-IN&gl=IN&ceid=IN:en",
 }
 
 # =========================================================================
 # 2. LLM gateway settings (ADR-3 — the actual client construction and all
 #    retry/backoff/fallback logic live only in newsagg/core/llm.py)
 # =========================================================================
-GEMINI_API_KEY = os.getenv("GEMINI_API_KEY", "")
+ANTHROPIC_API_KEY = os.getenv("ANTHROPIC_API_KEY", "")
 TAUT_URL = os.getenv("TAUT_URL", "http://localhost:8000/v1")
+OLLAMA_MODEL = os.getenv("OLLAMA_MODEL", "llama3.1")
+
+# Web-search fallback (query_engine.web_search_node) — Tavily, not a DDG
+# scrape: a real API with a free tier, built for LLM/RAG use (already-clean
+# results, optional full-page raw_content so we don't have to fetch+parse
+# pages ourselves).
+TAVILY_API_KEY = os.getenv("TAVILY_API_KEY", "")
 
 # =========================================================================
 # 3. Infrastructure endpoints

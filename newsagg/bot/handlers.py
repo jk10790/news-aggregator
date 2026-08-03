@@ -9,12 +9,14 @@ Callback-data protocol (Telegram caps callback_data at 64 bytes):
     t:<slug>            toggle interest <slug>
     t:done              close picker, confirm (or nudge if 0 interests)
     c:daily/weekly/paused   set delivery cadence
-    h:<0-23>            set delivery hour (UTC)
+    h:<0-23>            set delivery hour, in the user's own timezone
+    z:<index into TIMEZONES>   set timezone
 """
 import html
 import logging
 
 from newsagg.core.taxonomy import BY_SLUG, TAXONOMY
+from newsagg.core.timeutil import local_hour_to_utc
 from newsagg.db.database import SessionLocal
 from newsagg.db.schema import Brief, Interest, User
 
@@ -23,11 +25,29 @@ logger = logging.getLogger(__name__)
 CADENCES = ("daily", "weekly", "paused")
 HOURS_PER_ROW = 6
 
+# Curated IANA zones rather than free-text entry — Telegram callback_data is
+# capped at 64 bytes and free-text city names are ambiguous ("Springfield").
+# (label, IANA name) — index into this list is what "z:<index>" carries.
+TIMEZONES = [
+    ("UTC", "UTC"),
+    ("US Pacific", "America/Los_Angeles"),
+    ("US Eastern", "America/New_York"),
+    ("London", "Europe/London"),
+    ("Berlin", "Europe/Berlin"),
+    ("India", "Asia/Kolkata"),
+    ("Dubai", "Asia/Dubai"),
+    ("Singapore", "Asia/Singapore"),
+    ("Tokyo", "Asia/Tokyo"),
+    ("Sydney", "Australia/Sydney"),
+    ("São Paulo", "America/Sao_Paulo"),
+]
+
 HELP_TEXT = (
     "<b>Commands</b>\n"
     "/start - onboard / re-show the welcome message\n"
     "/topics - pick the topics you want news about\n"
-    "/schedule - set your delivery cadence and hour (UTC)\n"
+    "/schedule - set your delivery cadence and hour (in your timezone)\n"
+    "/timezone - set your timezone\n"
     "/brief - view your latest brief\n"
     "/help - this message\n\n"
     "Or just send me a message and ask about the news — I'll look it up."
@@ -64,6 +84,19 @@ def schedule_keyboard(cadence: str, hour: int) -> dict:
         label = f"✅ {h:02d}" if h == hour else f"{h:02d}"
         row.append({"text": label, "callback_data": f"h:{h}"})
         if len(row) == HOURS_PER_ROW:
+            rows.append(row)
+            row = []
+    if row:
+        rows.append(row)
+    return {"inline_keyboard": rows}
+
+
+def timezone_keyboard(tz_name: str) -> dict:
+    rows, row = [], []
+    for idx, (label, iana) in enumerate(TIMEZONES):
+        mark = "✅ " if iana == tz_name else ""
+        row.append({"text": f"{mark}{label}", "callback_data": f"z:{idx}"})
+        if len(row) == 2:
             rows.append(row)
             row = []
     if row:
@@ -137,13 +170,27 @@ async def _handle_schedule(api, chat_id: str) -> None:
     try:
         user = db.query(User).filter(User.telegram_chat_id == chat_id).first()
         cadence = user.delivery_cadence if user else "daily"
-        hour = user.delivery_hour_utc if user else 7
+        hour = user.delivery_hour_local if user else 7
+        tz_name = user.timezone if user else "UTC"
     finally:
         db.close()
     await api.send_message(
         chat_id,
-        "Choose your delivery cadence and hour. All times are UTC.",
+        f"Choose your delivery cadence and hour, in your timezone ({tz_name} — "
+        "change it with /timezone).",
         reply_markup=schedule_keyboard(cadence, hour),
+    )
+
+
+async def _handle_timezone(api, chat_id: str) -> None:
+    db = SessionLocal()
+    try:
+        user = db.query(User).filter(User.telegram_chat_id == chat_id).first()
+        tz_name = user.timezone if user else "UTC"
+    finally:
+        db.close()
+    await api.send_message(
+        chat_id, "Pick your timezone:", reply_markup=timezone_keyboard(tz_name)
     )
 
 
@@ -175,7 +222,8 @@ async def _handle_brief(api, chat_id: str) -> None:
         if brief is None:
             await api.send_message(
                 chat_id,
-                f"No brief yet — you'll get your first one at {user.delivery_hour_utc:02d}:00 UTC.",
+                f"No brief yet — you'll get your first one at {user.delivery_hour_local:02d}:00 "
+                f"{user.timezone}.",
             )
             return
 
@@ -231,11 +279,10 @@ async def handle_callback(api, callback_query: dict) -> None:
             interests = db.query(Interest).filter(Interest.user_id == user.id).all()
             if interests:
                 await api.answer_callback(cq_id, "All set!")
-                hour = user.delivery_hour_utc
                 await api.send_message(
                     chat_id,
-                    f"You're set! First brief at {hour:02d}:00 UTC. "
-                    "Change anytime with /topics or /schedule.",
+                    f"You're set! First brief at {user.delivery_hour_local:02d}:00 "
+                    f"{user.timezone}. Change anytime with /topics or /schedule.",
                 )
             else:
                 await api.answer_callback(cq_id, "Pick at least one topic first")
@@ -249,7 +296,7 @@ async def handle_callback(api, callback_query: dict) -> None:
             user.delivery_cadence = cadence
             db.commit()
             await api.edit_reply_markup(
-                chat_id, message_id, schedule_keyboard(cadence, user.delivery_hour_utc)
+                chat_id, message_id, schedule_keyboard(cadence, user.delivery_hour_local)
             )
             await api.answer_callback(cq_id, f"Cadence set: {cadence}")
 
@@ -261,12 +308,29 @@ async def handle_callback(api, callback_query: dict) -> None:
             if not (0 <= hour <= 23):
                 await api.answer_callback(cq_id, "Unknown hour")
                 return
-            user.delivery_hour_utc = hour
+            user.delivery_hour_local = hour
+            user.delivery_hour_utc = local_hour_to_utc(hour, user.timezone)
             db.commit()
             await api.edit_reply_markup(
                 chat_id, message_id, schedule_keyboard(user.delivery_cadence, hour)
             )
-            await api.answer_callback(cq_id, f"Delivery hour set: {hour:02d}:00 UTC")
+            await api.answer_callback(cq_id, f"Delivery hour set: {hour:02d}:00 {user.timezone}")
+
+        elif data.startswith("z:"):
+            try:
+                idx = int(data[2:])
+                _, tz_name = TIMEZONES[idx]
+            except (ValueError, IndexError):
+                await api.answer_callback(cq_id, "Unknown timezone")
+                return
+            user.timezone = tz_name
+            user.delivery_hour_utc = local_hour_to_utc(user.delivery_hour_local, tz_name)
+            db.commit()
+            await api.edit_reply_markup(chat_id, message_id, timezone_keyboard(tz_name))
+            await api.answer_callback(
+                cq_id,
+                f"Timezone set: {tz_name}. Brief at {user.delivery_hour_local:02d}:00 {tz_name}.",
+            )
 
         else:
             logger.warning("Unrecognized callback_data: %r", data)
@@ -314,6 +378,7 @@ async def handle_free_text(api, chat_id: str, text: str) -> None:
 COMMAND_HANDLERS = {
     "/topics": lambda api, chat_id, message: _handle_topics(api, chat_id),
     "/schedule": lambda api, chat_id, message: _handle_schedule(api, chat_id),
+    "/timezone": lambda api, chat_id, message: _handle_timezone(api, chat_id),
     "/brief": lambda api, chat_id, message: _handle_brief(api, chat_id),
 }
 

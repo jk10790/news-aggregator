@@ -51,6 +51,12 @@ class TelegramAPI:
             f"{self.base}/editMessageReplyMarkup",
             json={"chat_id": chat_id, "message_id": message_id, "reply_markup": reply_markup},
         )
+        # Telegram 400s with "message is not modified" whenever the new
+        # markup is byte-identical to what's already shown (e.g. re-tapping
+        # the currently-selected hour/topic/timezone) — a benign no-op, not
+        # a real failure, so it's swallowed here rather than at every caller.
+        if r.status_code == 400 and "message is not modified" in r.text:
+            return r.json()
         r.raise_for_status()
         return r.json()
 

@@ -89,18 +89,28 @@ services:
       - "8000:8000"
     environment:
       - TAUT_PROXY_HOST=0.0.0.0
-      - GEMINI_API_KEY=${GEMINI_API_KEY:-}
+      - ANTHROPIC_API_KEY=${ANTHROPIC_API_KEY:-}
       - OLLAMA_API_BASE=http://host.docker.internal:11434
+      # Taut's semantic cache embeds only the last user-role message.
+      # newsagg/core/llm.py's complete() sends retrieved context as its own
+      # (non-last) message specifically so context differences change the
+      # cache's scope hash instead of polluting the query embedding — see
+      # that function's docstring and taut's docs/integration.md "Keep the
+      # query separate from the boilerplate". Cache left at its default (on).
       # Retries live in newsagg/core/llm.py only (ADR-3) — taut must not
       # multiply them with its own retry loop.
       - TAUT_NUM_RETRIES=0
       # Fail fast (HTTP 400) when a prompt exceeds the model's context
       # window (matters for ollama's small window on the simple tier);
-      # the gateway then falls back to direct Gemini in the same attempt.
+      # the gateway then falls back to direct Anthropic in the same attempt.
       - TAUT_GUARD_ENABLED=1
-      # Defaults match newsagg/core/llm.py TIER_MODELS exactly (ADR-3):
-      # simple -> ollama/llama3.1, standard & complex -> gemini/gemini-2.5-flash.
-      - TAUT_ROUTING_TIERS={"simple":["ollama/${OLLAMA_MODEL:-llama3.1}"],"standard":["gemini/${GEMINI_MODEL:-gemini-2.5-flash}"],"complex":["gemini/${GEMINI_MODEL:-gemini-2.5-flash}"]}
+      # No TAUT_ROUTING_TIERS: newsagg/core/llm.py always sends an explicit
+      # model on every call (ADR-3's tier->model mapping is the single
+      # choke point), so taut's own tiered-classifier routing never
+      # activates per taut's docs (integration.md: "the client-provided
+      # model passes straight through" unless the caller omits a model or
+      # sets ignore_client_model=True). Configuring it here would be dead,
+      # misleading config.
     volumes:
       - hf_cache:/hf-cache
     healthcheck:

@@ -8,10 +8,50 @@ from unittest.mock import AsyncMock
 
 import pytest
 from pydantic import ValidationError
+from sqlalchemy import create_engine
+from sqlalchemy.orm import sessionmaker
+from sqlalchemy.pool import StaticPool
 
+import newsagg.db.database as database_module
+from newsagg.core import taxonomy
 from newsagg.core.models import ArticleRaw
+from newsagg.db.schema import Base, Topic as TopicRow
 from newsagg.ingestion import triage
 from newsagg.ingestion.triage import TriageOutput, _run_once
+
+_DEFAULT_TOPICS = [
+    ("ai", "AI & ML", "\U0001f916"),
+    ("engineering", "Engineering & Infra", "\U0001f6e0️"),
+]
+
+
+@pytest.fixture(autouse=True)
+def topic_registry(monkeypatch):
+    """TriageOutput's topic normalization hits the topic registry (known
+    aliases still resolve without a DB call, but anything unrecognized goes
+    through taxonomy.record_sighting) — give every test in this file an
+    isolated sqlite DB, seeded with the topics these tests exercise, rather
+    than touching real Postgres."""
+    engine = create_engine(
+        "sqlite:///:memory:",
+        connect_args={"check_same_thread": False},
+        poolclass=StaticPool,
+    )
+    Base.metadata.create_all(engine)
+    testing_session_local = sessionmaker(autocommit=False, autoflush=False, bind=engine)
+    monkeypatch.setattr(database_module, "SessionLocal", testing_session_local)
+
+    db = testing_session_local()
+    try:
+        for slug, label, emoji in _DEFAULT_TOPICS:
+            db.add(TopicRow(slug=slug, label=label, emoji=emoji, status="active", article_count=0))
+        db.commit()
+    finally:
+        db.close()
+    taxonomy.refresh()
+
+    yield testing_session_local
+    engine.dispose()
 
 
 class FakeRecord:
@@ -43,10 +83,11 @@ def test_topic_label_mapped_to_slug():
         importance_score=5,
         key_insights=[],
     )
-    assert out.topics == ["databases"]
+    # "Databases" is a merged alias -> the consolidated "engineering" bucket.
+    assert out.topics == ["engineering"]
 
 
-def test_unknown_topic_label_is_dropped():
+def test_unknown_topic_label_registered_as_discovery_candidate():
     out = TriageOutput(
         relevant=True,
         reasoning="nonsense",
@@ -55,7 +96,10 @@ def test_unknown_topic_label_is_dropped():
         importance_score=5,
         key_insights=[],
     )
-    assert out.topics == []
+    # Not dropped: normalized into a candidate slug, tracked toward promotion,
+    # but not yet classifiable/pickable until it clears the threshold.
+    assert out.topics == ["quantum_basketweaving"]
+    assert "quantum_basketweaving" not in taxonomy.slugs()
 
 
 def test_mixed_known_and_unknown_topics():
@@ -67,7 +111,9 @@ def test_mixed_known_and_unknown_topics():
         importance_score=5,
         key_insights=[],
     )
-    assert out.topics == ["databases", "distsys", "ai"]
+    # "Databases" and "Distributed Systems" both alias to "engineering" and
+    # dedupe into a single entry.
+    assert out.topics == ["engineering", "quantum_basketweaving", "ai"]
 
 
 def test_ai_and_ml_label_maps_to_ai_slug():

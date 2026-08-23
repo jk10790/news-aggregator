@@ -17,6 +17,7 @@ class ArticleRaw(BaseModel):
     summary: str = Field(description="The body or summary snippet of the article")
     published: str = Field(description="The publication timestamp string")
     author: Optional[str] = Field(default="Unknown", description="Author name if available")
+    region: str = Field(default="global", description="Geographic region of the source feed (e.g. india, us, global) — set at the feed level, see newsagg.core.regions")
 
 class ArticleVerified(ArticleRaw):
     """

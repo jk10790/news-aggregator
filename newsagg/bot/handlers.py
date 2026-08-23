@@ -6,8 +6,9 @@ object and the raw Telegram update dict — same logic, different
 transport (ADR-2).
 
 Callback-data protocol (Telegram caps callback_data at 64 bytes):
-    t:<slug>            toggle interest <slug>
-    t:done              close picker, confirm (or nudge if 0 interests)
+    t:<slug>            toggle category interest <slug> (core.taxonomy)
+    r:<slug>            toggle region interest <slug> (core.regions)
+    t:done              close picker, confirm (or nudge if 0 categories)
     c:daily/weekly/paused   set delivery cadence
     h:<0-23>            set delivery hour, in the user's own timezone
     z:<index into TIMEZONES>   set timezone
@@ -15,7 +16,8 @@ Callback-data protocol (Telegram caps callback_data at 64 bytes):
 import html
 import logging
 
-from newsagg.core.taxonomy import BY_SLUG, TAXONOMY
+from newsagg.core import regions as regions_module
+from newsagg.core import taxonomy
 from newsagg.core.timeutil import local_hour_to_utc
 from newsagg.db.database import SessionLocal
 from newsagg.db.schema import Brief, Interest, User
@@ -58,16 +60,30 @@ HELP_TEXT = (
 # Keyboards
 # ---------------------------------------------------------------------------
 
-def interest_keyboard(selected: set[str]) -> dict:
+def _button_rows(items, selected: set[str], prefix: str) -> list[list[dict]]:
     rows, row = [], []
-    for t in TAXONOMY:
-        mark = "✅ " if t.slug in selected else ""
-        row.append({"text": f"{mark}{t.emoji} {t.label}", "callback_data": f"t:{t.slug}"})
+    for item in items:
+        mark = "✅ " if item.slug in selected else ""
+        row.append({"text": f"{mark}{item.emoji} {item.label}", "callback_data": f"{prefix}:{item.slug}"})
         if len(row) == 2:
             rows.append(row)
             row = []
     if row:
         rows.append(row)
+    return rows
+
+
+def interest_keyboard(selected_categories: set[str], selected_regions: set[str] | None = None) -> dict:
+    """Two independent sections — categories (WHAT, core.taxonomy) and
+    regions (WHERE, core.regions) — rather than one flat grid. A user picks
+    from each axis separately; briefs are built per (category, region)
+    combination they hold (brief_engine.active_interests)."""
+    selected_regions = selected_regions or set()
+
+    rows = [[{"text": "— Categories —", "callback_data": "noop"}]]
+    rows += _button_rows(taxonomy.active_topics(), selected_categories, "t")
+    rows.append([{"text": "— Regions —", "callback_data": "noop"}])
+    rows += _button_rows(regions_module.all_regions(), selected_regions, "r")
     rows.append([{"text": "Done ✔️", "callback_data": "t:done"}])
     return {"inline_keyboard": rows}
 
@@ -118,18 +134,23 @@ def get_or_create_user(db, chat_id: str, first_name: str | None) -> User:
     return user
 
 
-def _render_brief_content(content) -> str:
-    """Render a Brief.content JSON blob for chat display.
+def _render_brief_messages(content) -> list[str]:
+    """Renders a Brief.content JSON blob into the list of chat messages to
+    send, in order.
 
     processor/brief_engine.py's assemble_brief() persists
-    `Brief.content = {"html": html_text}` where html_text is already
-    fully escaped/ready for parse_mode="HTML" (see
-    brief_engine._persist_brief). Render it as-is; fall back to a
-    defensively-escaped str() only for unexpected/legacy shapes.
+    `Brief.content = {"messages": [...]}` — one or more chunks, already
+    fully escaped/ready for parse_mode="HTML" (Telegram caps a single
+    sendMessage at 4096 chars, see brief_engine.BRIEF_MESSAGE_CHAR_LIMIT).
+    Falls back to the older single-string `{"html": ...}` shape for Brief
+    rows persisted before this changed, and to a defensively-escaped str()
+    for anything else unexpected.
     """
+    if isinstance(content, dict) and content.get("messages"):
+        return list(content["messages"])
     if isinstance(content, dict) and content.get("html"):
-        return content["html"]
-    return html.escape(str(content))
+        return [content["html"]]
+    return [html.escape(str(content))]
 
 
 # ---------------------------------------------------------------------------
@@ -143,26 +164,30 @@ async def _handle_start(api, chat_id: str, message: dict) -> None:
     db = SessionLocal()
     try:
         user = get_or_create_user(db, chat_id, first_name)
-        selected = {i.topic for i in user.interests}
+        selected_categories = {i.topic for i in user.interests if i.kind == "category"}
+        selected_regions = {i.topic for i in user.interests if i.kind == "region"}
     finally:
         db.close()
 
     greeting = f", {html.escape(first_name)}" if first_name else ""
     text = (
         f"\U0001f44b Welcome{greeting}! I curate a personalized news brief just for you.\n\n"
-        "Pick the topics you care about below — tap Done when you're finished."
+        "Pick the topics (and optionally regions) you care about below — tap Done when you're finished."
     )
-    await api.send_message(chat_id, text, reply_markup=interest_keyboard(selected))
+    await api.send_message(chat_id, text, reply_markup=interest_keyboard(selected_categories, selected_regions))
 
 
 async def _handle_topics(api, chat_id: str) -> None:
     db = SessionLocal()
     try:
         user = db.query(User).filter(User.telegram_chat_id == chat_id).first()
-        selected = {i.topic for i in user.interests} if user else set()
+        selected_categories = {i.topic for i in user.interests if i.kind == "category"} if user else set()
+        selected_regions = {i.topic for i in user.interests if i.kind == "region"} if user else set()
     finally:
         db.close()
-    await api.send_message(chat_id, "Your topics:", reply_markup=interest_keyboard(selected))
+    await api.send_message(
+        chat_id, "Your topics:", reply_markup=interest_keyboard(selected_categories, selected_regions)
+    )
 
 
 async def _handle_schedule(api, chat_id: str) -> None:
@@ -227,7 +252,8 @@ async def _handle_brief(api, chat_id: str) -> None:
             )
             return
 
-        await api.send_message(chat_id, _render_brief_content(brief.content))
+        for message in _render_brief_messages(brief.content):
+            await api.send_message(chat_id, message)
     finally:
         db.close()
 
@@ -248,14 +274,19 @@ async def handle_callback(api, callback_query: dict) -> None:
     try:
         user = get_or_create_user(db, chat_id, from_user.get("first_name"))
 
-        if data.startswith("t:") and data != "t:done":
+        if data == "noop":
+            await api.answer_callback(cq_id)
+
+        elif data.startswith(("t:", "r:")) and data != "t:done":
+            kind = "category" if data.startswith("t:") else "region"
             slug = data[2:]
-            if slug not in BY_SLUG:
-                await api.answer_callback(cq_id, "Unknown topic")
+            valid_slugs = taxonomy.by_slug() if kind == "category" else regions_module.by_slug()
+            if slug not in valid_slugs:
+                await api.answer_callback(cq_id, "Unknown option")
                 return
             existing = (
                 db.query(Interest)
-                .filter(Interest.user_id == user.id, Interest.topic == slug)
+                .filter(Interest.user_id == user.id, Interest.kind == kind, Interest.topic == slug)
                 .first()
             )
             if existing:
@@ -264,20 +295,27 @@ async def handle_callback(api, callback_query: dict) -> None:
                 answer_text = "Removed"
             else:
                 db.add(
-                    Interest(user_id=user.id, topic=slug, source="explicit", engagement_score=1.0)
+                    Interest(user_id=user.id, kind=kind, topic=slug, source="explicit", engagement_score=1.0)
                 )
                 db.commit()
                 answer_text = "Added ✅"
 
-            selected = {
-                i.topic for i in db.query(Interest).filter(Interest.user_id == user.id).all()
-            }
-            await api.edit_reply_markup(chat_id, message_id, interest_keyboard(selected))
+            all_interests = db.query(Interest).filter(Interest.user_id == user.id).all()
+            selected_categories = {i.topic for i in all_interests if i.kind == "category"}
+            selected_regions = {i.topic for i in all_interests if i.kind == "region"}
+            await api.edit_reply_markup(
+                chat_id, message_id, interest_keyboard(selected_categories, selected_regions)
+            )
             await api.answer_callback(cq_id, answer_text)
 
         elif data == "t:done":
-            interests = db.query(Interest).filter(Interest.user_id == user.id).all()
-            if interests:
+            has_category = (
+                db.query(Interest)
+                .filter(Interest.user_id == user.id, Interest.kind == "category")
+                .first()
+                is not None
+            )
+            if has_category:
                 await api.answer_callback(cq_id, "All set!")
                 await api.send_message(
                     chat_id,
@@ -285,8 +323,8 @@ async def handle_callback(api, callback_query: dict) -> None:
                     f"{user.timezone}. Change anytime with /topics or /schedule.",
                 )
             else:
-                await api.answer_callback(cq_id, "Pick at least one topic first")
-                await api.edit_reply_markup(chat_id, message_id, interest_keyboard(set()))
+                await api.answer_callback(cq_id, "Pick at least one category first")
+                await api.edit_reply_markup(chat_id, message_id, interest_keyboard(set(), set()))
 
         elif data.startswith("c:"):
             cadence = data[2:]

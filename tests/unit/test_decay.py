@@ -55,7 +55,7 @@ def test_explicit_interest_100_days_stale_still_included(session_factory):
     ])
     try:
         now = datetime.datetime(2020, 1, 1, tzinfo=UTC) + datetime.timedelta(days=100)
-        assert active_interests(user, now) == ["ai"]
+        assert active_interests(user, now) == [("ai", "global")]
     finally:
         db.close()
 
@@ -74,7 +74,7 @@ def test_implicit_interest_included_at_28_days_score_one(session_factory):
     try:
         now = datetime.datetime(2020, 1, 1, tzinfo=UTC) + datetime.timedelta(days=28)
         # 1.0 * 0.5 ** (28/14) == 0.25 >= 0.2 -> still included
-        assert active_interests(user, now) == ["cloud"]
+        assert active_interests(user, now) == [("cloud", "global")]
     finally:
         db.close()
 
@@ -105,6 +105,6 @@ def test_explicit_and_decayed_implicit_mixed_dedup_preserved(session_factory):
         now = datetime.datetime(2020, 1, 1, tzinfo=UTC) + datetime.timedelta(days=50)
         # "ai" is explicit -> always in. "cloud"/"security" implicit at 50
         # days have decayed below 0.2 -> excluded.
-        assert active_interests(user, now) == ["ai"]
+        assert active_interests(user, now) == [("ai", "global")]
     finally:
         db.close()

@@ -1,16 +1,19 @@
 """Observer agent: passively infers implicit topic interests from a user's
 conversational messages and updates the interests table.
 
-Extraction is constrained to the fixed taxonomy (newsagg.core.taxonomy) via
-a Literal type on the structured-output schema — the LLM cannot invent
-free-form topic strings. All LLM calls go through newsagg.core.llm.complete
+Extraction is constrained to the taxonomy's currently-active topics
+(newsagg.core.taxonomy) via a Literal type on the structured-output schema
+— the LLM cannot invent free-form topic strings here (that's triage's job,
+via taxonomy.record_sighting). Since the active set is now DB-backed and
+changes over time, the Literal is rebuilt per call from the live set rather
+than fixed at import time. All LLM calls go through newsagg.core.llm.complete
 (ADR-3).
 """
 import datetime
 import logging
 from typing import List, Literal, Optional, TypedDict
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, create_model
 from langgraph.graph import StateGraph, END
 
 from newsagg.db.database import SessionLocal
@@ -23,11 +26,6 @@ logger = logging.getLogger(__name__)
 CONFIDENCE_THRESHOLD = 0.9
 ENGAGEMENT_BUMP = 0.1
 
-# Slugs the Observer may assign — excludes the "top" pseudo-topic, which is
-# an importance-based bucket, not a genuine interest a user can hold.
-_TOPIC_SLUGS = tuple(t.slug for t in taxonomy.CLASSIFIABLE)
-_TAXONOMY_HINT = ", ".join(f"{t.slug} ({t.label})" for t in taxonomy.CLASSIFIABLE)
-
 
 # =========================================================================
 # Observer Agent LangGraph State & Models
@@ -39,12 +37,20 @@ class ObserverState(TypedDict):
     confidence: float
 
 
-class InterestExtraction(BaseModel):
-    topic: Optional[Literal[_TOPIC_SLUGS]] = Field(
-        default=None,
-        description="Single taxonomy topic slug implied by the user's latest message, or null if none applies.",
+def _build_extraction_model():
+    """Rebuilds the Literal-constrained extraction schema from the
+    taxonomy's current active, classifiable topics (excludes "top", an
+    importance-based bucket rather than a genuine interest)."""
+    topics = taxonomy.classifiable()
+    slugs = tuple(t.slug for t in topics) or ("__none__",)
+    return create_model(
+        "InterestExtraction",
+        topic=(
+            Optional[Literal[slugs]],
+            Field(default=None, description="Single taxonomy topic slug implied by the user's latest message, or null if none applies."),
+        ),
+        confidence=(float, Field(default=0.0, description="Confidence 0.0-1.0 that this is a genuine interest.")),
     )
-    confidence: float = Field(default=0.0, description="Confidence 0.0-1.0 that this is a genuine interest.")
 
 
 # =========================================================================
@@ -52,11 +58,13 @@ class InterestExtraction(BaseModel):
 # =========================================================================
 async def extract_interests_node(state: ObserverState) -> ObserverState:
     """Extracts at most one taxonomy-constrained topic from the latest message."""
+    extraction_model = _build_extraction_model()
+    taxonomy_hint = ", ".join(f"{t.slug} ({t.label})" for t in taxonomy.classifiable())
     latest_msg = state["message_history"][-1]
     system_prompt = "You are an AI observing a user's conversational history to infer their genuine interests."
     user_prompt = f"""
 Based on the user's latest message, decide if it implies interest in exactly one of these topics:
-{_TAXONOMY_HINT}
+{taxonomy_hint}
 
 Latest Message: "{latest_msg}"
 
@@ -71,7 +79,7 @@ Rules:
             tier="simple",
             system=system_prompt,
             user=user_prompt,
-            response_model=InterestExtraction,
+            response_model=extraction_model,
             namespace=str(state["chat_id"]),
         )
         state["topic"] = extraction.topic

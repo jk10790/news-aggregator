@@ -26,8 +26,8 @@ A local-first, event-driven pipeline with two user-facing loops:
                                             failures -> [triage-dlq]              ▼
                                                                         storage/consumer
                                                                         (embed via core/embeddings,
-                                                                         taxonomy bools, importance,
-                                                                         semantic dedup, upsert)
+                                                                         taxonomy bools, region,
+                                                                         importance, semantic dedup, upsert)
                                                                                   │
                                                                                   ▼
                                                                               ChromaDB
@@ -59,11 +59,11 @@ ones.
 
 | Package | Service / entry point | Responsibility |
 | :--- | :--- | :--- |
-| `newsagg/core/` | — (library) | Shared foundations: `taxonomy.py` (the fixed topic list), `llm.py` (the only LLM gateway), `embeddings.py` (the only SentenceTransformer), `models.py` (Kafka message contracts). |
+| `newsagg/core/` | — (library) | Shared foundations: `taxonomy.py` (dynamic, DB-backed topic registry — see [`DATA_MODEL.md`](DATA_MODEL.md) §1), `regions.py` (static region registry derived from `config.RSS_FEEDS`), `llm.py` (the only LLM gateway), `embeddings.py` (the only SentenceTransformer), `models.py` (Kafka message contracts). |
 | `newsagg/db/` | — (library) | SQLAlchemy schema + session factory. Postgres, Alembic-managed only (ADR-7). |
-| `newsagg/ingestion/` | `newsagg-producer` (manual/cron), `newsagg-triage` | Producer pulls RSS feeds, scrubs boilerplate, publishes `ArticleRaw` to `raw-articles`. Triage consumer classifies each article with an LLM (tier `simple`) into taxonomy slugs + importance score, publishes `ArticleVerified` to `verified-articles`; failures go to `triage-dlq`. |
-| `newsagg/storage/` | `newsagg-storage` | Consumes `verified-articles`; embeds explicitly, writes parent/child chunks to ChromaDB with per-topic boolean metadata and real importance scores; semantic dedup; failures go to `storage-dlq`. Also owns retention cleanup. |
-| `newsagg/processor/` | — (library, driven by scheduler) | `brief_engine.py`: builds one cached `TopicModule` per active topic per day (one LLM call each, tier `standard`), then stitches per-user briefs from cached modules with zero further LLM calls. |
+| `newsagg/ingestion/` | `newsagg-producer` (manual/cron), `newsagg-triage` | Producer pulls RSS feeds (each tagged with a region, per-feed item-count override supported), scrubs boilerplate, publishes `ArticleRaw` to `raw-articles`. Triage consumer classifies each article with an LLM (tier `simple`) into taxonomy slugs (unrecognized labels become discovery candidates, not dropped) + importance score, publishes `ArticleVerified` to `verified-articles`; failures go to `triage-dlq`. |
+| `newsagg/storage/` | `newsagg-storage` | Consumes `verified-articles`; embeds explicitly, writes parent/child chunks to ChromaDB with per-topic boolean metadata, region, and real importance scores; semantic dedup; failures go to `storage-dlq`. Also owns retention cleanup. |
+| `newsagg/processor/` | — (library, driven by scheduler) | `brief_engine.py`: builds one cached `TopicModule` per active (topic, region) pair per day (one LLM call each, tier `standard`), then stitches per-user briefs from cached modules with zero further LLM calls. Each module renders as an HTML `<blockquote>` card; the assembled brief is chunked into multiple Telegram messages if it would exceed the 4096-char `sendMessage` cap (`BRIEF_MESSAGE_CHAR_LIMIT`) — never splitting a module's card across two messages. |
 | `newsagg/scheduler/` | `newsagg-scheduler` | Asyncio loop, 1-minute tick. On the hour: deliver briefs to users due that hour. Daily 03:00 UTC: ChromaDB retention pruning. |
 | `newsagg/bot/` | `newsagg-bot` | Telegram long-poll loop (`poller.py`), thin Bot API wrapper (`telegram_api.py`), and transport-agnostic handlers (`handlers.py`) for commands, inline-keyboard callbacks, and free text. |
 | `newsagg/api/` | `newsagg-api` | FastAPI: `/query` (NDJSON RAG stream), `/brief/{chat_id}`, `/webhook/telegram` (deploy-time alternative to long-polling — calls the same `handlers.py`), `/health`. `query_engine.py` is a LangGraph CRAG graph; `observer.py` extracts implicit interests from free text. |
@@ -86,14 +86,27 @@ Condensed from the ADRs in [`OVERHAUL_PLAN.md`](OVERHAUL_PLAN.md) §2:
   the model to a tier via `TAUT_ROUTING_TIERS` (used only for its per-tier
   behaviors, e.g. skipping compression on the `simple` tier). Retries and the
   Taut-to-direct-Gemini fallback all live in `core/llm.py` and nowhere else.
-- **Fixed topic taxonomy** (ADR-4). `newsagg/core/taxonomy.py` defines 10
-  classifiable slugs plus the pseudo-topic `top` (importance ≥ 8, any
-  category). Triage output, Chroma metadata (per-topic booleans), the
-  interest picker, and the Observer all use these slugs. No free-form topic
-  strings anywhere.
-- **Topic-centric briefs, O(topics) not O(users)** (ADR-5). One LLM call per
-  active topic per day, cached as a `TopicModule` row; per-user briefs are
-  template-stitched HTML with zero additional LLM calls.
+- **Dynamic, DB-backed topic taxonomy** (ADR-4, revised — see
+  [`DATA_MODEL.md`](DATA_MODEL.md) §1). `newsagg/core/taxonomy.py` reads
+  active topics from the `topics` table rather than a hardcoded list.
+  Triage seeds a `candidate` row for any label it emits that isn't already
+  active, promoting to `active` at `config.TOPIC_PROMOTE_THRESHOLD`
+  sightings; only active topics get a Chroma boolean, appear in the
+  interest picker, or are usable by the Observer. Seeded active: `ai`,
+  `engineering`, `security`, `business`, `science`, `sports`, plus the
+  pseudo-topic `top` (importance ≥ 8, any category, still a hardcoded
+  constant since it isn't a discovered subject).
+- **Region axis, orthogonal to topic** (`newsagg/core/regions.py`). Regions
+  are tagged at the RSS feed level (`config.RSS_FEEDS`), not LLM-inferred —
+  `india`, `india_telangana_ap` (Telangana + Andhra Pradesh, combined —
+  the only states with dedicated English-language regional press), `us`,
+  `global`. A user's brief draws on the cross-product of their active
+  category × region picks; no region picks defaults to unscoped (`global`)
+  for every category.
+- **Topic-centric briefs, O(topics × regions) not O(users)** (ADR-5). One
+  LLM call per active (topic, region) pair per day, cached as a
+  `TopicModule` row; per-user briefs are template-stitched HTML with zero
+  additional LLM calls.
 - **Interest decay** (ADR-13). Explicit interests (user tapped a button)
   never decay. Implicit interests (Observer-inferred) decay
   `0.5 ** (days_since / 14)` and drop out below 0.2.

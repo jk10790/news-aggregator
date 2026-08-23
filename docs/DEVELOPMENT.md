@@ -68,8 +68,10 @@ grep -rn "parse_mode.*Markdown" newsagg/
 - **All LLM calls** go through `newsagg.core.llm.complete(tier=..., ...)`.
   Retries, tier routing, and fallback live there — never at call sites.
 - **All embeddings** come from `newsagg.core.embeddings.embed()`.
-- **Topic strings** are taxonomy slugs, validated at boundaries. Never
-  introduce free-form topic strings into metadata or interests.
+- **Topic strings** are taxonomy slugs, validated at boundaries. Unrecognized
+  labels from the LLM are normalized and tracked via
+  `taxonomy.record_sighting()` (discovery candidates), never written into
+  metadata/interests as free-form strings directly.
 - **Postgres schema changes** go through Alembic revisions with named
   constraints. No `create_all`.
 - **Telegram output** is HTML parse mode with `html.escape()` on all dynamic
@@ -82,15 +84,32 @@ grep -rn "parse_mode.*Markdown" newsagg/
 
 ## 4. Common changes
 
-**Add an RSS feed** — add a URL to `RSS_FEEDS` in `newsagg/config.py`. If
-its subject falls outside the taxonomy, articles will triage as irrelevant.
+**Add an RSS feed** — add an entry to `RSS_FEEDS` in `newsagg/config.py`:
+`{"url": ..., "region": "india" | "india_telangana_ap" | "us" | "global", "max_items": <optional override>}`.
+If its subject falls entirely outside what the triage prompt enumerates,
+articles will either triage as irrelevant or seed new discovery candidates
+(see below) rather than an existing category — that's expected, not a bug.
 
-**Add a taxonomy topic** — append a `Topic` to `TAXONOMY` in
-`newsagg/core/taxonomy.py`, add the slug to the triage prompt's enumerated
-list (`newsagg/ingestion/prompts/triage_system_prompt.txt`), and re-ingest
+**Add/change a taxonomy category** — the taxonomy is dynamic
+(`newsagg/db/schema.Topic`, `newsagg/core/taxonomy.py`), not a hardcoded
+list: a topic label the triage LLM emits that isn't already an active slug
+is auto-registered as a `candidate` row and promotes to `active` once seen
+`config.TOPIC_PROMOTE_THRESHOLD` times — no code change needed for organic
+growth. To seed a category active immediately (bypass discovery) or retire
+one, write an Alembic migration against the `topics` table (see
+`alembic/versions/f1a2b3c4d5e6_consolidate_topic_categories.py` for the
+pattern) and, if consolidating existing categories, update the triage
+prompt's alias map (`newsagg/ingestion/triage.py::_TOPIC_ALIASES`) so old
+LLM output routes to the new slug. Re-ingest
 (`scripts/backfill_reingest.py`) so existing Chroma entries gain the new
-`topic_<slug>` boolean. Picker, Observer, and filters pick it up
-automatically from `TAXONOMY`.
+`topic_<slug>` boolean — picker, Observer, and filters pick up active
+topics automatically via `taxonomy.active_topics()` (TTL-cached, no restart
+needed beyond the cache window).
+
+**Add a region** — regions are static, derived from `RSS_FEEDS` at
+`newsagg/core/regions.py` (`all_regions()`), so tagging a new feed with an
+unseen region slug is enough for it to appear; add a friendly label/emoji
+to `regions._LABELS` too, or it'll fall back to a title-cased slug.
 
 **Add a bot command** — add a handler in `newsagg/bot/handlers.py` and
 register it in the command dispatcher there; both the poller and the webhook

@@ -1,15 +1,16 @@
 # News Aggregator — Personalized Telegram News Bot
 
-A local-first, event-driven news pipeline: RSS feeds are ingested, triaged by
-an LLM into a fixed topic taxonomy, embedded into ChromaDB, and delivered as
-a personalized daily/weekly brief to each user's Telegram chat at the hour
-they choose — with zero operator involvement after `/start`. Users can also
-just ask the bot questions and get a conversational, RAG-backed answer.
+A local-first, event-driven news pipeline: RSS feeds (each tagged with a
+region) are ingested, triaged by an LLM into a dynamically-discovered topic
+taxonomy, embedded into ChromaDB, and delivered as a personalized
+daily/weekly brief to each user's Telegram chat at the hour they choose —
+with zero operator involvement after `/start`. Users can also just ask the
+bot questions and get a conversational, RAG-backed answer.
 
 **Documentation:**
 
 - [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) — components, data flow, key design decisions
-- [`docs/DATA_MODEL.md`](docs/DATA_MODEL.md) — DB schema, Kafka contracts, Chroma metadata, taxonomy
+- [`docs/DATA_MODEL.md`](docs/DATA_MODEL.md) — DB schema, Kafka contracts, Chroma metadata, taxonomy + region axis
 - [`docs/DEVELOPMENT.md`](docs/DEVELOPMENT.md) — setup, tests, conventions and grep gates
 - [`docs/OPERATIONS.md`](docs/OPERATIONS.md) — running, ingesting, backfills, troubleshooting
 - [`docs/ROADMAP.md`](docs/ROADMAP.md) — future features and their hook points
@@ -42,8 +43,8 @@ alembic upgrade head           # creates users/interests/topic_modules/briefs
 Then, on a fresh RSS ingest (see §5), message your bot on Telegram:
 
 ```
-/start          -> pick your topics from the inline keyboard, tap Done
-/schedule       -> pick a delivery hour (all times UTC)
+/start          -> pick your categories AND regions from the inline keyboard, tap Done
+/schedule       -> pick a delivery hour (in your own timezone)
 ```
 
 At the chosen hour, you'll receive an HTML-formatted brief built from real
@@ -58,8 +59,8 @@ operator at any point.
 | :--- | :--- | :--- |
 | Redpanda | `9092` / `29092` | Kafka-compatible broker: `raw-articles` → `verified-articles`, plus `triage-dlq` / `storage-dlq`. |
 | Redpanda Console | `8080` | Web UI to inspect topics/offsets ([http://localhost:8080](http://localhost:8080)). |
-| ChromaDB | `8002` (container `8000`) | Vector store: parent/child chunks, taxonomy-boolean metadata. |
-| Postgres | `5432` | `users`, `interests`, `topic_modules`, `briefs` (Alembic-managed). |
+| ChromaDB | `8002` (container `8000`) | Vector store: parent/child chunks, taxonomy-boolean + region metadata. |
+| Postgres | `5432` | `users`, `topics`, `interests`, `topic_modules`, `briefs` (Alembic-managed). |
 | Taut proxy | `8000` | OpenAI-compatible LLM gateway (`newsagg/core/llm.py`'s only client target); routes `simple` → local Ollama, `standard` → Claude Haiku, `complex` → Claude Sonnet, with a direct-Anthropic fallback baked into the gateway if Taut is unreachable. |
 | FastAPI (`newsagg-api`) | `8050` | `/query` (NDJSON RAG stream), `/brief/{chat_id}`, `/webhook/telegram` (deploy-time alternative to long-polling), `/health`. |
 
@@ -78,16 +79,17 @@ operator at any point.
                                             failures -> [triage-dlq]              ▼
                                                                         storage/consumer
                                                                         (embed via core/embeddings,
-                                                                         taxonomy bools, importance,
-                                                                         semantic dedup, upsert)
+                                                                         taxonomy bools, region,
+                                                                         importance, semantic dedup, upsert)
                                                                                   │
                                                                                   ▼
                                                                               ChromaDB
                                                                                   │
  ┌────────────────────────── scheduler service (asyncio, 1-min tick) ────────────┤
- │  hourly: users due this hour -> union of their topics                         │
- │          -> topic modules (1 LLM call/topic, cached in Postgres)              │
- │          -> stitch per-user brief (0 LLM calls) -> deliver -> record          │
+ │  hourly: users due this hour -> union of their (category, region) pairs       │
+ │          -> topic modules (1 LLM call/pair, cached in Postgres)               │
+ │          -> stitch per-user brief (0 LLM calls), chunked to fit Telegram's    │
+ │             4096-char cap -> deliver -> record                               │
  │  daily 03:00 UTC: chroma retention cleanup                                    │
  └───────────────────────────────────────────────────────────────────────────────┘
                                                                                   │
@@ -109,14 +111,22 @@ Key design decisions (full rationale in `docs/OVERHAUL_PLAN.md` §2):
   codebase goes through `complete()`. It's the only module allowed to
   construct an `openai.AsyncOpenAI` client, and the only place retry/tier
   routing/Taut→Anthropic fallback logic lives.
-- **Fixed topic taxonomy** (`newsagg/core/taxonomy.py`) — triage, storage,
-  the interest picker, and the Observer all classify into the same 10
-  slugs (`ai`, `cloud`, `security`, `startups`, `programming`, `distsys`,
-  `databases`, `business`, `science`, `sports`) plus a pseudo-topic `top`
-  (importance ≥ 8, any category). No free-form topic strings anywhere.
-- **Topic-centric briefs** — one LLM call per active *topic* per day
-  (cached in Postgres as `TopicModule`), not one per user. Per-user briefs
-  are template-stitched from cached modules with zero additional LLM calls.
+- **Dynamic, DB-backed topic taxonomy** (`newsagg/core/taxonomy.py`) —
+  triage seeds a candidate row for any topic label it emits that isn't
+  already active, auto-promoting to active once seen
+  `config.TOPIC_PROMOTE_THRESHOLD` times. Seeded active: `ai`,
+  `engineering` (cloud/infra, distributed systems, databases,
+  programming), `security`, `business` (includes startups/VC),
+  `science`, `sports`, plus the pseudo-topic `top` (importance ≥ 8, any
+  category — still hardcoded, not a discovered subject).
+- **Region axis, orthogonal to topic** (`newsagg/core/regions.py`) —
+  `india`, `india_telangana_ap`, `us`, `global`, tagged at the RSS feed
+  level (not LLM-inferred). Users pick categories *and* regions in
+  `/topics`; briefs draw on the cross-product of both.
+- **Topic-centric briefs** — one LLM call per active (topic, region) pair
+  per day (cached in Postgres as `TopicModule`), not one per user.
+  Per-user briefs are template-stitched from cached modules with zero
+  additional LLM calls, chunked into multiple Telegram messages if needed.
 - **Explicit interests never decay; implicit ones do** — a topic the user
   tapped in `/topics` stays forever; a topic the Observer inferred from
   free text decays (`0.5 ** (days_since / 14)`) and drops out below 0.2.
@@ -128,9 +138,10 @@ Key design decisions (full rationale in `docs/OVERHAUL_PLAN.md` §2):
 | Command / input | Behavior |
 | :--- | :--- |
 | `/start` | Onboard (creates the user keyed on `telegram_chat_id`) and show the topic picker. Re-running it re-shows the picker. |
-| `/topics` | Show the interest picker reflecting current selections; tap a topic to toggle it, tap Done to close. |
-| `/schedule` | Pick delivery cadence (Daily / Weekly / Pause) and delivery hour (00–23, UTC). |
-| `/brief` | Show your latest delivered brief, or a friendly "nothing yet" / "pick topics first" message. |
+| `/topics` | Show the interest picker (Categories + Regions sections) reflecting current selections; tap to toggle, tap Done to close (requires ≥ 1 category). |
+| `/schedule` | Pick delivery cadence (Daily / Weekly / Pause) and delivery hour (00–23, in your own timezone — set via `/timezone`). |
+| `/timezone` | Pick your IANA timezone from a curated list. |
+| `/brief` | Show your latest delivered brief (as one or more messages), or a friendly "nothing yet" / "pick topics first" message. |
 | `/help` | List commands. |
 | Any other text | Routed through a LangGraph CRAG pipeline (vector search + web-search fallback) for a conversational answer; also silently updates your implicit interests via the Observer. |
 
@@ -148,7 +159,13 @@ newsagg-producer          # or: python -m newsagg.ingestion.producer
 
 The triage and storage consumers (already running via `dev.sh`) will pick
 the new articles up automatically and index them into ChromaDB with real
-importance scores and taxonomy metadata.
+importance scores, taxonomy metadata, and region.
+
+Feeds live in `RSS_FEEDS` in `newsagg/config.py`, each with a `url` and a
+`region` (`india` / `india_telangana_ap` / `us` / `global`); optionally a
+per-feed `max_items` override (default `RSS_MAX_ITEMS_PER_FEED`, an env
+var) for low-frequency/high-value sources that need more than the global
+default per run.
 
 ### Backfilling after a metadata-shape change
 
@@ -191,7 +208,7 @@ then runs the real hourly scheduler and asserts a real Telegram
 ```
 newsagg/
 ├── config.py            # env parsing only
-├── core/                 # taxonomy, LLM gateway, embeddings, shared models
+├── core/                 # taxonomy (dynamic), regions, LLM gateway, embeddings, shared models
 ├── db/                   # SQLAlchemy schema + session factory
 ├── ingestion/             # RSS producer, triage consumer
 ├── storage/               # ChromaDB consumer, vector store, retention cleanup

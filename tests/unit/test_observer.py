@@ -13,8 +13,30 @@ from sqlalchemy.orm import sessionmaker
 from sqlalchemy.pool import StaticPool
 
 import newsagg.api.observer as observer_module
-from newsagg.api.observer import InterestExtraction, observe_conversation
-from newsagg.db.schema import Base, User, Interest
+import newsagg.db.database as database_module
+from newsagg.api.observer import observe_conversation
+from newsagg.core import taxonomy
+from newsagg.db.schema import Base, Topic as TopicRow, User, Interest
+
+# "cloud" needs to exist as an active topic for the Literal-constrained
+# extraction schema (built dynamically per call from taxonomy.classifiable())
+# to accept it.
+_DEFAULT_TOPICS = [("cloud", "Cloud & Infra", "☁️")]
+
+
+def _seed_default_topics(session_local) -> None:
+    db = session_local()
+    try:
+        for slug, label, emoji in _DEFAULT_TOPICS:
+            db.add(TopicRow(slug=slug, label=label, emoji=emoji, status="active", article_count=0))
+        db.commit()
+    finally:
+        db.close()
+
+
+def _extraction(topic, confidence):
+    """Builds a valid instance of the dynamically-generated extraction model."""
+    return observer_module._build_extraction_model()(topic=topic, confidence=confidence)
 
 
 @pytest.fixture
@@ -27,6 +49,9 @@ def session_factory(monkeypatch):
     Base.metadata.create_all(engine)
     testing_session_local = sessionmaker(autocommit=False, autoflush=False, bind=engine)
     monkeypatch.setattr(observer_module, "SessionLocal", testing_session_local)
+    monkeypatch.setattr(database_module, "SessionLocal", testing_session_local)
+    _seed_default_topics(testing_session_local)
+    taxonomy.refresh()
     yield testing_session_local
     engine.dispose()
 
@@ -60,7 +85,7 @@ async def test_high_confidence_new_topic_creates_implicit_interest(session_facto
     make_user(chat_id=chat_id)
     monkeypatch.setattr(
         observer_module, "complete",
-        _mock_complete(InterestExtraction(topic="cloud", confidence=0.95)),
+        _mock_complete(_extraction(topic="cloud", confidence=0.95)),
     )
 
     await observe_conversation(chat_id, "tell me more about kubernetes and cloud infra")
@@ -83,7 +108,7 @@ async def test_low_confidence_creates_nothing(session_factory, make_user, monkey
     make_user(chat_id=chat_id)
     monkeypatch.setattr(
         observer_module, "complete",
-        _mock_complete(InterestExtraction(topic="cloud", confidence=0.5)),
+        _mock_complete(_extraction(topic="cloud", confidence=0.5)),
     )
 
     await observe_conversation(chat_id, "meh, whatever")
@@ -116,7 +141,7 @@ async def test_existing_explicit_interest_refreshed_and_bumped(session_factory, 
 
     monkeypatch.setattr(
         observer_module, "complete",
-        _mock_complete(InterestExtraction(topic="cloud", confidence=0.95)),
+        _mock_complete(_extraction(topic="cloud", confidence=0.95)),
     )
 
     await observe_conversation(chat_id, "more cloud news please")
@@ -140,7 +165,9 @@ async def test_invalid_topic_slug_rejected_nothing_written(session_factory, make
     async def _fake(**kwargs):
         # Simulate exactly what newsagg.core.llm.complete would do for an
         # out-of-taxonomy slug: model_validate raises pydantic.ValidationError.
-        return InterestExtraction.model_validate({"topic": "not_a_real_topic", "confidence": 0.95})
+        return observer_module._build_extraction_model().model_validate(
+            {"topic": "not_a_real_topic", "confidence": 0.95}
+        )
 
     monkeypatch.setattr(observer_module, "complete", _fake)
 

@@ -13,6 +13,7 @@ import os
 from pydantic import BaseModel, Field
 
 from newsagg import config
+from newsagg.core import regions as regions_module
 from newsagg.core import taxonomy
 from newsagg.core.llm import complete
 from newsagg.db.database import SessionLocal
@@ -48,6 +49,13 @@ QUIET_DAY_MESSAGE = (
     "today's brief. We'll be back next time something worth reading shows up."
 )
 
+# Telegram hard-caps sendMessage at 4096 UTF-16 code units. Sections are
+# packed into as few messages as possible without splitting a section across
+# two messages (that would break its <blockquote>), so this needs headroom
+# below the real cap for the closing tags/greeting/join overhead — not the
+# exact limit.
+BRIEF_MESSAGE_CHAR_LIMIT = 3500
+
 _PROMPT_PATH = os.path.join(os.path.dirname(__file__), "prompts", "topic_module_prompt.txt")
 try:
     with open(_PROMPT_PATH, "r") as _f:
@@ -82,21 +90,26 @@ def _decayed_implicit_score(engagement_score: float, days_since: float) -> float
     return engagement_score * (0.5 ** (days_since / IMPLICIT_HALF_LIFE_DAYS))
 
 
-def active_interests(user, now: datetime.datetime) -> list[str]:
-    """Topic slugs this user's brief should draw on right now.
+def _active_slugs(user, now: datetime.datetime, kind: str) -> list[str]:
+    """Slugs of the given kind ('category' | 'region') this user's brief
+    should draw on right now.
 
     Explicit interests (source == "explicit") are ALWAYS included, no
     matter how stale (ADR-13) — the user opted in directly.
 
     Implicit interests (source == "implicit", inferred by the Observer)
     decay per `_decayed_implicit_score` and are only included while the
-    decayed score is >= 0.2.
+    decayed score is >= 0.2. Only category interests are ever implicit in
+    practice (Observer doesn't infer regions), but the decay rule applies
+    uniformly regardless.
     """
     now_utc = _as_utc(now)
     slugs: list[str] = []
     seen: set[str] = set()
 
     for interest in user.interests:
+        if interest.kind != kind:
+            continue
         if interest.source == "explicit":
             include = True
         else:
@@ -110,6 +123,16 @@ def active_interests(user, now: datetime.datetime) -> list[str]:
             slugs.append(interest.topic)
 
     return slugs
+
+
+def active_interests(user, now: datetime.datetime) -> list[tuple[str, str]]:
+    """(category, region) pairs this user's brief should build modules for
+    — the cross product of their active category and region picks. A user
+    with no region picks gets "global" (unscoped) for every category,
+    matching pre-region-axis behavior."""
+    categories = _active_slugs(user, now, "category")
+    region_slugs = _active_slugs(user, now, "region") or ["global"]
+    return [(category, region) for category in categories for region in region_slugs]
 
 
 # ---------------------------------------------------------------------------
@@ -126,32 +149,37 @@ def _get_collection():
     return vector_store.get_or_create_collection()
 
 
-def _topic_where(slug: str, cutoff_int: int) -> dict:
+def _topic_where(slug: str, region: str, cutoff_int: int) -> dict:
     from newsagg.storage import vector_store
 
     date_clause = {"published_int": {"$gte": cutoff_int}}
+    clauses = [date_clause]
+    region_clause = vector_store.region_filter(region)
+    if region_clause:
+        clauses.append(region_clause)
 
     if slug == "top":
-        return {"$and": [{"type": {"$eq": "parent"}}, {"importance_score": {"$gte": 8}}, date_clause]}
+        return {"$and": [{"type": {"$eq": "parent"}}, {"importance_score": {"$gte": 8}}, *clauses]}
 
     # topic_filter([slug]) already returns {"$and": [{"type": ...}, <topic
-    # clause>]} — splice the date clause into that same $and list rather
+    # clause>]} — splice the extra clauses into that same $and list rather
     # than nesting another $and inside it.
     topic_clause = vector_store.topic_filter([slug])
-    return {"$and": topic_clause["$and"] + [date_clause]}
+    return {"$and": topic_clause["$and"] + clauses}
 
 
-def fetch_topic_articles(slug: str, now: datetime.datetime) -> list[dict]:
-    """Fetches candidate articles for one topic module via Chroma get()
-    (metadata filter, not a similarity query) restricted to the last
+def fetch_topic_articles(slug: str, region: str, now: datetime.datetime) -> list[dict]:
+    """Fetches candidate articles for one (topic, region) module via Chroma
+    get() (metadata filter, not a similarity query) restricted to the last
     BRIEF_LOOKBACK_HOURS, sorted by importance_score descending and capped
-    at TOPIC_MODULE_MAX_ARTICLES.
+    at TOPIC_MODULE_MAX_ARTICLES. region="global" is unscoped (draws from
+    every region).
     """
     now_utc = _as_utc(now)
     cutoff = now_utc - datetime.timedelta(hours=config.BRIEF_LOOKBACK_HOURS)
     cutoff_int = int(cutoff.strftime("%Y%m%d"))
 
-    where = _topic_where(slug, cutoff_int)
+    where = _topic_where(slug, region, cutoff_int)
     collection = _get_collection()
     result = collection.get(where=where, include=["metadatas", "documents"])
 
@@ -194,18 +222,18 @@ def _build_user_prompt(topic_label: str, articles: list[dict]) -> str:
     return "\n".join(lines)
 
 
-async def build_topic_module(slug: str, date) -> TopicModuleContent | None:
-    """Idempotent: a TopicModule row already existing for (slug, date) is
-    returned as-is with zero LLM calls. Otherwise fetches candidate
-    articles; if none, returns None (and nothing is persisted, so a later
-    call can retry once articles show up). Otherwise makes exactly ONE
-    core.llm.complete() call and persists the result.
+async def build_topic_module(slug: str, region: str, date) -> TopicModuleContent | None:
+    """Idempotent: a TopicModule row already existing for (slug, region,
+    date) is returned as-is with zero LLM calls. Otherwise fetches
+    candidate articles; if none, returns None (and nothing is persisted, so
+    a later call can retry once articles show up). Otherwise makes exactly
+    ONE core.llm.complete() call and persists the result.
     """
     db = SessionLocal()
     try:
         existing = (
             db.query(TopicModule)
-            .filter(TopicModule.topic == slug, TopicModule.module_date == date)
+            .filter(TopicModule.topic == slug, TopicModule.region == region, TopicModule.module_date == date)
             .first()
         )
         if existing is not None:
@@ -215,12 +243,15 @@ async def build_topic_module(slug: str, date) -> TopicModuleContent | None:
         # of that day so fetch_topic_articles' rolling BRIEF_LOOKBACK_HOURS
         # window covers the module's full day.
         now = datetime.datetime.combine(date, datetime.time.max, tzinfo=datetime.timezone.utc)
-        articles = fetch_topic_articles(slug, now)
+        articles = fetch_topic_articles(slug, region, now)
         if not articles:
             return None
 
-        topic_meta = taxonomy.BY_SLUG.get(slug)
+        topic_meta = taxonomy.by_slug().get(slug)
         topic_label = topic_meta.label if topic_meta else slug
+        if region != "global":
+            region_meta = regions_module.by_slug().get(region)
+            topic_label = f"{topic_label} — {region_meta.label if region_meta else region}"
         user_prompt = _build_user_prompt(topic_label, articles)
 
         content: TopicModuleContent = await complete(
@@ -230,7 +261,7 @@ async def build_topic_module(slug: str, date) -> TopicModuleContent | None:
             response_model=TopicModuleContent,
         )
 
-        db.add(TopicModule(topic=slug, module_date=date, content=content.model_dump()))
+        db.add(TopicModule(topic=slug, region=region, module_date=date, content=content.model_dump()))
         db.commit()
         return content
     finally:
@@ -242,51 +273,93 @@ async def build_topic_module(slug: str, date) -> TopicModuleContent | None:
 # ---------------------------------------------------------------------------
 
 
-def _render_module_html(slug: str, content: TopicModuleContent) -> str:
-    topic_meta = taxonomy.BY_SLUG.get(slug)
+def _render_module_html(slug: str, region: str, content: TopicModuleContent) -> str:
+    topic_meta = taxonomy.by_slug().get(slug)
     label = topic_meta.label if topic_meta else slug
     emoji = f"{topic_meta.emoji} " if topic_meta else ""
 
-    lines = [f"{emoji}<b>{html.escape(label)}</b>", html.escape(content.headline), ""]
+    if region != "global":
+        region_meta = regions_module.by_slug().get(region)
+        region_label = region_meta.label if region_meta else region
+        region_emoji = f"{region_meta.emoji} " if region_meta else ""
+        label = f"{label} — {region_emoji}{region_label}"
+
+    items_html = []
     for item in content.items:
-        lines.append(
+        items_html.append(
             f'• <a href="{html.escape(item.url)}">{html.escape(item.title)}</a> '
             f"— {html.escape(item.summary_line)}"
         )
-    return "\n".join(lines)
+    # <blockquote> gives each module a distinct visual card (Telegram renders
+    # it with a quote bar + tinted background) instead of everything bleeding
+    # together as one wall of text.
+    body = "\n".join([html.escape(content.headline), "", *items_html])
+    return f"{emoji}<b>{html.escape(label)}</b>\n<blockquote>{body}</blockquote>"
 
 
-def assemble_brief(user, modules: dict, now: datetime.datetime | None = None) -> str:
-    """Stitches cached TopicModuleContent objects into one HTML message.
-    ZERO LLM calls — pure template assembly, html.escape()'d throughout,
-    only <b> and <a href> tags. Always records a Brief row for today
-    (idempotent), even on a quiet day where every module is None, so the
-    scheduler's "already briefed today" check works whether or not the
-    brief actually had content.
+def _chunk_messages(greeting: str, sections: list[str]) -> list[str]:
+    """Greedily packs section blocks into as few messages as possible,
+    never splitting a single section across two messages (that would break
+    its <blockquote>), respecting BRIEF_MESSAGE_CHAR_LIMIT per message.
+
+    The greeting only prefixes the first message. A single section that
+    alone exceeds the limit is sent as its own (oversized) message rather
+    than dropped or mangled — rare given TOPIC_MODULE_MAX_ARTICLES caps
+    each module at 5 items, but safer than failing outright.
+    """
+    messages: list[str] = []
+    current = greeting
+
+    for section in sections:
+        candidate = f"{current}\n\n{section}" if current else section
+        if len(candidate) <= BRIEF_MESSAGE_CHAR_LIMIT or not current:
+            current = candidate
+        else:
+            messages.append(current)
+            current = section
+
+    if current:
+        messages.append(current)
+
+    return messages
+
+
+def assemble_brief(user, modules: dict, now: datetime.datetime | None = None) -> list[str]:
+    """Stitches cached TopicModuleContent objects into one or more HTML
+    messages (Telegram caps sendMessage at 4096 chars — see
+    BRIEF_MESSAGE_CHAR_LIMIT), chunked at section boundaries so a
+    <blockquote> is never split across messages. ZERO LLM calls — pure
+    template assembly, html.escape()'d throughout. Always records a Brief
+    row for today (idempotent), even on a quiet day where every module is
+    None, so the scheduler's "already briefed today" check works whether or
+    not the brief actually had content.
 
     `now` is optional and defaults to wall-clock UTC now; run_hour passes
     its own `now` through explicitly so the persisted brief_date always
     matches the hour being processed rather than wall-clock time (this
     matters for tests driving run_hour with a fixed `now`).
+
+    `modules` keys are (topic_slug, region_slug) tuples — see
+    active_interests / run_hour.
     """
     sections = []
-    for slug, content in modules.items():
+    for (slug, region), content in modules.items():
         if content is None:
             continue
-        sections.append(_render_module_html(slug, content))
+        sections.append(_render_module_html(slug, region, content))
 
     if sections:
         first_name = getattr(user, "first_name", None)
         greeting = f"Good morning, {html.escape(first_name)}!" if first_name else "Good morning!"
-        html_text = greeting + "\n\n" + "\n\n".join(sections)
+        messages = _chunk_messages(greeting, sections)
     else:
-        html_text = QUIET_DAY_MESSAGE
+        messages = [QUIET_DAY_MESSAGE]
 
-    _persist_brief(user, html_text, now)
-    return html_text
+    _persist_brief(user, messages, now)
+    return messages
 
 
-def _persist_brief(user, html_text: str, now: datetime.datetime | None = None) -> None:
+def _persist_brief(user, messages: list[str], now: datetime.datetime | None = None) -> None:
     today = _as_utc(now).date() if now is not None else datetime.datetime.now(datetime.timezone.utc).date()
     db = SessionLocal()
     try:
@@ -296,7 +369,7 @@ def _persist_brief(user, html_text: str, now: datetime.datetime | None = None) -
             .first()
         )
         if existing is None:
-            db.add(Brief(user_id=user.id, brief_date=today, content={"html": html_text}))
+            db.add(Brief(user_id=user.id, brief_date=today, content={"messages": messages}))
             db.commit()
     finally:
         db.close()
@@ -307,11 +380,16 @@ def _persist_brief(user, html_text: str, now: datetime.datetime | None = None) -
 # ---------------------------------------------------------------------------
 
 
-async def deliver(user, html_text: str, now: datetime.datetime | None = None) -> bool:
+async def deliver(user, messages: list[str], now: datetime.datetime | None = None) -> bool:
     """Sends the assembled brief over Telegram (ADR-2/ADR-9 — the one
-    product bot). Imports TelegramAPI lazily so this module stays importable
-    before/without the bot package's real network dependencies. On success,
-    marks today's Brief row delivered_at.
+    product bot) as one or more sequential messages (see
+    BRIEF_MESSAGE_CHAR_LIMIT/_chunk_messages — Telegram caps a single
+    sendMessage at 4096 chars). Imports TelegramAPI lazily so this module
+    stays importable before/without the bot package's real network
+    dependencies. Only marks today's Brief row delivered_at if every
+    message sends successfully — a partial send (first N messages landed,
+    Nth+1 failed) is still reported as a failure so the gap is visible in
+    logs, even though the user did receive something.
 
     `now` is optional (see assemble_brief) so run_hour can pin the
     delivered-brief lookup to the hour being processed instead of
@@ -320,11 +398,15 @@ async def deliver(user, html_text: str, now: datetime.datetime | None = None) ->
     from newsagg.bot.telegram_api import TelegramAPI
 
     api = TelegramAPI(config.TELEGRAM_BOT_TOKEN)
-    try:
-        await api.send_message(user.telegram_chat_id, html_text)
-    except Exception as e:  # noqa: BLE001 — delivery boundary, must never raise
-        logger.error("Failed to deliver brief to user %s: %s", user.id, e)
-        return False
+    for i, message in enumerate(messages):
+        try:
+            await api.send_message(user.telegram_chat_id, message)
+        except Exception as e:  # noqa: BLE001 — delivery boundary, must never raise
+            logger.error(
+                "Failed to deliver brief message %d/%d to user %s: %s",
+                i + 1, len(messages), user.id, e,
+            )
+            return False
 
     _mark_delivered(user, now)
     return True
@@ -393,24 +475,24 @@ async def run_hour(now: datetime.datetime) -> None:
 
         logger.info("run_hour(%02d:00 UTC): %d user(s) due.", now.hour, len(due_users))
 
-        user_topics: dict[int, list[str]] = {}
-        topic_slugs: set[str] = set()
+        user_pairs: dict[int, list[tuple[str, str]]] = {}
+        all_pairs: set[tuple[str, str]] = set()
         for user in due_users:
-            slugs = active_interests(user, now)
-            user_topics[user.id] = slugs
-            topic_slugs.update(slugs)
+            pairs = active_interests(user, now)
+            user_pairs[user.id] = pairs
+            all_pairs.update(pairs)
 
-        modules: dict[str, TopicModuleContent | None] = {}
-        for slug in topic_slugs:
+        modules: dict[tuple[str, str], TopicModuleContent | None] = {}
+        for slug, region in all_pairs:
             try:
-                modules[slug] = await build_topic_module(slug, today)
-            except Exception as e:  # noqa: BLE001 — one bad topic must not sink the run
-                logger.error("build_topic_module failed for topic %s: %s", slug, e)
-                modules[slug] = None
+                modules[(slug, region)] = await build_topic_module(slug, region, today)
+            except Exception as e:  # noqa: BLE001 — one bad module must not sink the run
+                logger.error("build_topic_module failed for (%s, %s): %s", slug, region, e)
+                modules[(slug, region)] = None
 
         for user in due_users:
-            user_modules = {slug: modules.get(slug) for slug in user_topics[user.id]}
-            html_text = assemble_brief(user, user_modules, now=now)
-            await deliver(user, html_text, now=now)
+            user_modules = {pair: modules.get(pair) for pair in user_pairs[user.id]}
+            messages = assemble_brief(user, user_modules, now=now)
+            await deliver(user, messages, now=now)
     finally:
         db.close()

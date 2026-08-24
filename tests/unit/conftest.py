@@ -19,7 +19,35 @@ from sqlalchemy.orm import sessionmaker
 from sqlalchemy.pool import StaticPool
 
 import newsagg.bot.handlers as handlers_module
+import newsagg.db.database as database_module
+from newsagg.core import taxonomy
 from newsagg.db.schema import Base
+
+# The consolidated taxonomy (ai/engineering/security/business/science/sports
+# — cloud+distsys+databases+programming merged into "engineering", startups
+# merged into "business"), seeded as 'active' rows — newsagg.core.taxonomy
+# reads topics from the DB now, so tests need these present rather than
+# relying on a hardcoded TAXONOMY constant.
+DEFAULT_TOPICS = [
+    ("ai",          "AI & ML",             "\U0001f916"),
+    ("engineering", "Engineering & Infra", "\U0001f6e0️"),
+    ("security",    "Security",            "\U0001f510"),
+    ("business",    "Business & Markets",  "\U0001f4c8"),
+    ("science",     "Science",             "\U0001f52c"),
+    ("sports",      "Sports",              "\U0001f3df️"),
+]
+
+
+def seed_default_topics(session_local) -> None:
+    from newsagg.db.schema import Topic as TopicRow
+
+    db = session_local()
+    try:
+        for slug, label, emoji in DEFAULT_TOPICS:
+            db.add(TopicRow(slug=slug, label=label, emoji=emoji, status="active", article_count=0))
+        db.commit()
+    finally:
+        db.close()
 
 
 @pytest.fixture
@@ -33,6 +61,12 @@ def db_session_factory(monkeypatch):
     testing_session_local = sessionmaker(autocommit=False, autoflush=False, bind=engine)
 
     monkeypatch.setattr(handlers_module, "SessionLocal", testing_session_local)
+    # newsagg.core.taxonomy imports SessionLocal fresh from db.database inside
+    # each function call (not a module-level binding), so patching the
+    # canonical source here is what actually redirects it in tests.
+    monkeypatch.setattr(database_module, "SessionLocal", testing_session_local)
+    seed_default_topics(testing_session_local)
+    taxonomy.refresh()  # reload the in-process cache under the new (per-test) engine
 
     yield testing_session_local
 

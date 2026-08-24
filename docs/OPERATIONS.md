@@ -99,6 +99,9 @@ From `.env` (see `.env.example`; parsing in `newsagg/config.py`):
 | `TELEGRAM_POLL_TIMEOUT` | `50` | Long-poll timeout seconds |
 | `BRIEF_LOOKBACK_HOURS` | `24` | Article window per topic module |
 | `TOPIC_MODULE_MAX_ARTICLES` | `5` | Articles per topic module |
+| `RSS_MAX_ITEMS_PER_FEED` | `15` | Default per-feed item cap; overridable per-feed via `max_items` in `RSS_FEEDS` |
+| `TOPIC_PROMOTE_THRESHOLD` | `5` | Sightings before a discovered topic candidate goes active |
+| `TOPIC_CACHE_TTL_SECONDS` | `60` | In-process cache TTL for the active-topic set (`newsagg.core.taxonomy`) |
 
 ---
 

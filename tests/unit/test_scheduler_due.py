@@ -82,7 +82,7 @@ def fake_articles(monkeypatch):
     """Patches brief_engine.fetch_topic_articles (the Chroma boundary) so
     build_topic_module sees non-empty candidates without touching Chroma.
     """
-    def _fake(slug, now):
+    def _fake(slug, region, now):
         return [{"title": "T", "url": "https://example.com/x", "summary": "S", "importance_score": 9}]
 
     monkeypatch.setattr(brief_engine, "fetch_topic_articles", _fake)

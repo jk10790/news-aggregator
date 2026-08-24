@@ -24,7 +24,8 @@ import chromadb
 from newsagg import config
 from newsagg.core.embeddings import embed
 from newsagg.core.models import ArticleVerified
-from newsagg.core.taxonomy import CLASSIFIABLE, SLUGS, chroma_key
+from newsagg.core import taxonomy
+from newsagg.core.taxonomy import chroma_key
 
 logger = logging.getLogger(__name__)
 
@@ -127,7 +128,7 @@ def topic_filter(slugs: list[str]) -> dict:
     the given taxonomy slugs (ADR-4). The pseudo-topic "top" is excluded from
     the OR clause — it isn't a boolean metadata key, it's a curated "high
     importance" view handled separately by callers (e.g. brief_engine)."""
-    ors = [{chroma_key(s): {"$eq": True}} for s in slugs if s in SLUGS and s != "top"]
+    ors = [{chroma_key(s): {"$eq": True}} for s in slugs if s in taxonomy.slugs() and s != "top"]
     if not ors:
         return {"type": {"$eq": "parent"}}
     clause = ors[0] if len(ors) == 1 else {"$or": ors}
@@ -135,7 +136,16 @@ def topic_filter(slugs: list[str]) -> dict:
 
 
 def _topic_booleans(article_topics: list[str]) -> dict:
-    return {chroma_key(t.slug): (t.slug in article_topics) for t in CLASSIFIABLE}
+    return {chroma_key(t.slug): (t.slug in article_topics) for t in taxonomy.classifiable()}
+
+
+def region_filter(region: str | None) -> dict | None:
+    """Builds a ChromaDB `where` clause for a single region, or None if
+    unscoped (region is None/"global" and the caller doesn't want to
+    restrict — global-scoped briefs draw from every region)."""
+    if not region or region == "global":
+        return None
+    return {"region": {"$eq": region}}
 
 
 def store_article(article: ArticleVerified):
@@ -189,6 +199,7 @@ def store_article(article: ArticleVerified):
         "importance_score": article.importance_score,
         "key_insights": " | ".join(article.key_insights),
         "topics": ",".join(article.topics),
+        "region": article.region,
         **_topic_booleans(article.topics),
     }
     collection.upsert(
@@ -222,6 +233,7 @@ def store_article(article: ArticleVerified):
             "url": url,
             "published": article.published,
             "published_int": published_int,
+            "region": article.region,
             **topic_bools,
         })
 

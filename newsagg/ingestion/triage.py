@@ -17,7 +17,7 @@ from pydantic import BaseModel, Field, field_validator
 from newsagg.config import REDPANDA_BROKER, TOPIC_RAW_ARTICLES, TOPIC_VERIFIED_ARTICLES
 from newsagg.core.models import ArticleRaw, ArticleVerified
 from newsagg.core.llm import complete
-from newsagg.core.taxonomy import SLUGS
+from newsagg.core import taxonomy
 
 logger = logging.getLogger(__name__)
 
@@ -29,32 +29,42 @@ CONCURRENCY = 10
 # Topic label -> taxonomy slug mapping
 # =========================================================================
 # The LLM sometimes returns a human label ("Databases", "Distributed Systems",
-# "AI & ML") instead of the exact slug. Map known aliases down to slugs;
-# anything that doesn't resolve is dropped rather than guessed at.
+# "AI & ML") instead of the exact slug, for the original seeded topics.
+# Known variants map straight to the slug (no DB hit). Anything else is
+# either an already-active slug (dynamic set, checked against the cache) or
+# a brand new subject — in which case it's registered as a discovery
+# candidate (newsagg.core.taxonomy.record_sighting), not dropped.
 _TOPIC_ALIASES: dict[str, str] = {
-    # identity (already a slug, case-insensitive)
-    **{slug: slug for slug in SLUGS},
     # AI
     "ai & ml": "ai", "ai and ml": "ai", "artificial intelligence": "ai", "machine learning": "ai",
-    # Cloud
-    "cloud & infra": "cloud", "cloud and infra": "cloud", "cloud infrastructure": "cloud",
     # Security
     "cybersecurity": "security", "infosec": "security",
-    # Startups
-    "startups & vc": "startups", "startups and vc": "startups", "venture capital": "startups",
-    # Programming
-    "software engineering": "programming", "developer tools": "programming",
-    # Distributed systems
-    "distributed systems": "distsys",
-    # Databases
-    "database": "databases",
-    # Business
+    # Engineering (merged: cloud/infra, distributed systems, databases, programming)
+    "cloud": "engineering", "cloud & infra": "engineering", "cloud and infra": "engineering",
+    "cloud infrastructure": "engineering", "infrastructure": "engineering", "devops": "engineering",
+    "distsys": "engineering", "distributed systems": "engineering",
+    "databases": "engineering", "database": "engineering",
+    "programming": "engineering", "software engineering": "engineering", "developer tools": "engineering",
+    "engineering & infra": "engineering",
+    # Business (merged: startups/VC)
+    "startups": "business", "startups & vc": "business", "startups and vc": "business",
+    "venture capital": "business",
     "business & markets": "business", "business and markets": "business", "markets": "business",
 }
 
 
 def _map_topic_to_slug(raw: str) -> str | None:
-    return _TOPIC_ALIASES.get(str(raw).strip().lower())
+    normalized = str(raw).strip().lower()
+    if not normalized:
+        return None
+    alias = _TOPIC_ALIASES.get(normalized)
+    if alias:
+        return alias
+    if normalized in taxonomy.slugs():
+        return normalized
+    # Unknown label — track it as a discovery candidate (or bump it toward
+    # promotion if it's been seen before). Never silently dropped.
+    return taxonomy.record_sighting(raw)
 
 
 class TriageOutput(BaseModel):
